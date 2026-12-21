@@ -5,3 +5,5 @@
 .gitattributes text eol=lf
 *.pdf binary
 *.xlsx binary
+*.sql text eol=lf
+*.yml text eol=lf
