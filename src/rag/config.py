@@ -6,7 +6,7 @@ import os
 import json
 from math import isfinite
 from .retrieval_errors import RetrievalConfigError
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -68,8 +68,24 @@ class Settings:
     excel_max_cell_chars: int = 3_000
     excel_max_row_chars: int = 4_000
     excel_max_chunk_chars: int = 4_096
+    vector_store_backend: str = "faiss"
+    # 連線字串含密碼，不放進 repr，避免被記錄到 log 或錯誤訊息。
+    database_url: str = field(default="", repr=False)
+    database_connect_timeout_seconds: int = 5
+    embedding_dimension: int = 1024
 
     def __post_init__(self) -> None:
+        if self.vector_store_backend not in {"faiss", "pgvector"}:
+            raise ValueError("VECTOR_STORE_BACKEND 必須是 faiss 或 pgvector。")
+        if self.vector_store_backend == "pgvector":
+            if not self.database_url.strip():
+                raise ValueError("VECTOR_STORE_BACKEND=pgvector 時，DATABASE_URL 不可為空白。")
+            if not self.database_url.startswith(("postgresql://", "postgres://")):
+                raise ValueError("DATABASE_URL 必須以 postgresql:// 開頭。")
+        if self.database_connect_timeout_seconds <= 0:
+            raise ValueError("DATABASE_CONNECT_TIMEOUT_SECONDS 必須大於 0。")
+        if self.embedding_dimension <= 0:
+            raise ValueError("EMBEDDING_DIMENSION 必須大於 0。")
         if self.reranker_batch_size <= 0 or self.reranker_max_length <= 0:
             raise RetrievalConfigError("Reranker batch size 與 max length 必須大於 0。")
         if self.reranker_enabled:
@@ -221,5 +237,15 @@ def load_settings(
         ),
         vlm_num_predict=_read_int(
             "VLM_NUM_PREDICT", defaults.vlm_num_predict
+        ),
+        vector_store_backend=os.getenv(
+            "VECTOR_STORE_BACKEND", defaults.vector_store_backend
+        ).strip().casefold(),
+        database_url=os.getenv("DATABASE_URL", defaults.database_url).strip(),
+        database_connect_timeout_seconds=_read_int(
+            "DATABASE_CONNECT_TIMEOUT_SECONDS", defaults.database_connect_timeout_seconds
+        ),
+        embedding_dimension=_read_int(
+            "EMBEDDING_DIMENSION", defaults.embedding_dimension
         ),
     )
