@@ -3,7 +3,8 @@
 對應 docs/pgvector-storage-spec-v0.1.md。目前完成：
 - 第 2 階段：連線與 schema 檢查
 - 第 3 階段：建庫寫入（單一交易，失敗完整回滾）
-搜尋與載入在後續階段加入。
+- 第 4 階段：PgVectorStore 向量搜尋
+重開後載入在後續階段加入。
 """
 
 from __future__ import annotations
@@ -25,10 +26,13 @@ from pgvector.psycopg import register_vector
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.types.json import Jsonb
 
+from langchain_core.documents import Document
+
 from .chunk_identity import digest
 from .config import Settings
 from .document_loader import DocumentBatch
 from .ocr_service import SUPPORTED_IMAGE_SUFFIXES
+from .retrieval_errors import DenseRetrievalError
 
 EXPECTED_SCHEMA_VERSION = 1
 
@@ -193,10 +197,12 @@ def save_knowledge_base(
     source_hashes: Mapping[str, str],
     vectors: np.ndarray,
     stats: Mapping[str, Any],
+    kb_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
     """以單一交易寫入新知識庫並設為 active，刪除舊知識庫（規格 7.1）。
 
     任一步驟失敗都會 ROLLBACK：資料庫維持舊的 active 知識庫，不留下半成品。
+    kb_id 可預先指定，讓 PgVectorStore 在寫入前就知道要查哪個知識庫。
     """
 
     chunks = batch.chunks
@@ -211,7 +217,7 @@ def save_knowledge_base(
             _reject_nul(content, f"「{source_key}」的預覽文字")
             texts.append((kind, source_key, content))
 
-    kb_id = uuid.uuid4()
+    kb_id = kb_id or uuid.uuid4()
     with connect(settings) as conn:
         check_schema(conn, settings)
         with conn.transaction():
@@ -248,12 +254,64 @@ def save_knowledge_base(
                     "INSERT INTO kb_source_texts (kb_id, kind, source_key, content) VALUES (%s, %s, %s, %s)",
                     [(kb_id, *text) for text in texts],
                 )
-            stored = conn.execute(
-                "SELECT count(*) FROM chunks WHERE kb_id = %s", (kb_id,)
-            ).fetchone()[0]
-            if stored != len(chunks):
-                raise PgStoreError(f"寫入 Chunk 數 {stored} 與預期 {len(chunks)} 不符。")
+            # 一致性檢查：資料庫內的 Chunk ID 必須與本次建庫的 Chunk 完全相同。
+            stored = {row[0] for row in conn.execute(
+                "SELECT chunk_id FROM chunks WHERE kb_id = %s", (kb_id,)
+            )}
+            if stored != {c.metadata["chunk_id"] for c in chunks}:
+                raise PgStoreError(f"寫入 Chunk {len(stored)} 筆與預期 {len(chunks)} 筆不一致。")
             conn.execute("UPDATE knowledge_bases SET status = 'retired' WHERE status = 'active'")
             conn.execute("UPDATE knowledge_bases SET status = 'active' WHERE id = %s", (kb_id,))
             conn.execute("DELETE FROM knowledge_bases WHERE status = 'retired'")
     return kb_id
+
+
+# --- 第 4 階段：向量搜尋 ------------------------------------------------------
+
+HNSW_DEFAULT_EF_SEARCH = 40
+
+
+class PgVectorStore:
+    """以 PostgreSQL 搜尋指定知識庫的向量；介面與 LangChain FAISS 的 similarity_search 相同。
+
+    使用 cosine 距離（<=>）。每次查詢開啟一條連線，用完即關閉。
+    """
+
+    def __init__(self, settings: Settings, kb_id: uuid.UUID, embeddings: Any | None = None) -> None:
+        self.settings = settings
+        self.kb_id = kb_id
+        self._embeddings = embeddings
+
+    @property
+    def embeddings(self) -> Any:
+        if self._embeddings is None:
+            from .vector_store import create_embeddings
+
+            self._embeddings = create_embeddings(self.settings)
+        return self._embeddings
+
+    def similarity_search(self, query: str, k: int = 4) -> list[Document]:
+        query_vector = np.asarray(self.embeddings.embed_query(query), dtype=np.float32)
+        if query_vector.shape != (self.settings.embedding_dimension,):
+            raise DenseRetrievalError(
+                f"問題向量維度 {query_vector.shape[-1] if query_vector.ndim else 0} 與 EMBEDDING_DIMENSION 不符。"
+            )
+        try:
+            with connect(self.settings) as conn, conn.transaction():
+                # HNSW 為近似搜尋，最多只回傳 ef_search 筆；k 較大時需同步調高。
+                conn.execute(
+                    f"SET LOCAL hnsw.ef_search = {max(HNSW_DEFAULT_EF_SEARCH, int(k))}"
+                )
+                rows = conn.execute(
+                    """
+                    SELECT page_content, metadata
+                    FROM chunks
+                    WHERE kb_id = %s
+                    ORDER BY embedding <=> %s
+                    LIMIT %s
+                    """,
+                    (self.kb_id, query_vector, k),
+                ).fetchall()
+        except (PgStoreError, psycopg.Error) as exc:
+            raise DenseRetrievalError("資料庫語意檢索暫時無法使用。", cause=exc) from exc
+        return [Document(page_content=content, metadata=metadata) for content, metadata in rows]

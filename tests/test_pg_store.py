@@ -1,4 +1,4 @@
-"""pgvector 儲存測試：設定驗證、連線、schema 檢查（第 2 階段）與建庫寫入（第 3 階段）。
+"""pgvector 儲存測試：設定驗證、連線、schema 檢查（第 2 階段）、建庫寫入（第 3 階段）與向量搜尋（第 4 階段）。
 
 整合測試需要資料庫：設定環境變數 TEST_DATABASE_URL 才會執行，否則 skip。
 寫入類測試會清空資料表，所以只允許名稱以 _test 結尾的資料庫。例如（PowerShell）：
@@ -11,12 +11,16 @@ import hashlib
 import io
 import json
 import os
+import uuid
 from pathlib import Path
 
 import numpy as np
 import psycopg
 import pytest
+from langchain_core.embeddings import Embeddings
+from openpyxl import Workbook
 
+from src.rag.chunk_identity import build_registry, validate_candidates
 from src.rag.config import Settings, load_settings
 from src.rag.document_loader import process_uploaded_documents
 from src.rag.knowledge_state import commit_knowledge_base
@@ -25,6 +29,7 @@ from src.rag.pg_store import (
     PgConnectionError,
     PgSchemaError,
     PgStoreError,
+    PgVectorStore,
     check_schema,
     config_fingerprint,
     connect,
@@ -33,7 +38,12 @@ from src.rag.pg_store import (
     save_knowledge_base,
     source_type_for,
 )
-from src.rag.vector_store import create_vector_store_from_vectors, embed_chunks
+from src.rag.retrieval_errors import DenseRetrievalError
+from src.rag.vector_store import (
+    create_vector_store_from_vectors,
+    embed_chunks,
+    similarity_search,
+)
 
 DB_ENV_KEYS = (
     "VECTOR_STORE_BACKEND",
@@ -162,7 +172,7 @@ def test_check_schema_rejects_dimension_mismatch() -> None:
 EXCEL_FIXTURES = Path(__file__).parent / "fixtures" / "excel"
 
 
-class FakeEmbeddings:
+class FakeEmbeddings(Embeddings):
     """固定向量的假 Embedding：不需要 Ollama。"""
 
     def __init__(self, dimension: int = 1024, *, count_offset: int = 0, poison: bool = False) -> None:
@@ -374,3 +384,91 @@ def test_failed_save_rolls_back_and_keeps_old_knowledge_base(test_db_settings: S
 
     assert _db_counts(test_db_settings) == before
     assert before["kbs"] == [(first, "active")]
+
+
+# --- 第 4 階段：向量搜尋 ------------------------------------------------------
+
+
+def test_vector_store_rejects_query_dimension_mismatch() -> None:
+    store = PgVectorStore(
+        Settings(vector_store_backend="pgvector", database_url="postgresql://rag:x@127.0.0.1:1/rag_test"),
+        uuid.uuid4(),
+        FakeEmbeddings(dimension=768),
+    )
+
+    with pytest.raises(DenseRetrievalError, match="維度"):
+        store.similarity_search("冷機重新啟動", k=3)
+
+
+def test_vector_store_connection_failure_is_dense_retrieval_error() -> None:
+    settings = Settings(
+        vector_store_backend="pgvector",
+        database_url="postgresql://rag:top-secret@127.0.0.1:1/rag_test",
+        database_connect_timeout_seconds=1,
+    )
+    store = PgVectorStore(settings, uuid.uuid4(), FakeEmbeddings())
+
+    with pytest.raises(DenseRetrievalError) as error:
+        similarity_search(store, "冷機重新啟動", top_k=3)
+
+    assert "top-secret" not in str(error.value)
+
+
+def _many_rows_sample(tmp_path: Path, rows: int = 80):
+    """每列各自成為一個 Chunk 的 Excel，用來產生超過 HNSW 預設 ef_search 的候選數。"""
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["編號", "內容"])
+    for index in range(rows):
+        sheet.append([f"ITEM-{index:03d}", f"第 {index} 筆測試資料，" + "說明文字" * 20])
+    path = tmp_path / "many_rows.xlsx"
+    workbook.save(path)
+    upload = _upload(path)
+    settings = Settings(chunk_size=100, chunk_overlap=10)
+    batch = process_uploaded_documents([upload], settings)
+    hashes = {upload.name: hashlib.sha256(upload.getvalue()).hexdigest()}
+    return batch, [upload.name], hashes, embed_chunks(batch.chunks, settings, FakeEmbeddings()), settings
+
+
+def test_search_returns_documents_that_match_registry(test_db_settings: Settings) -> None:
+    batch, names, hashes, vectors = build_sample()
+    kb_id = save_knowledge_base(test_db_settings, batch, names, hashes, vectors, {})
+    store = PgVectorStore(test_db_settings, kb_id, FakeEmbeddings())
+
+    results = similarity_search(store, batch.chunks[0].page_content, top_k=5)
+
+    assert results[0].metadata["chunk_id"] == batch.chunks[0].metadata["chunk_id"]
+    validate_candidates(results, build_registry(batch.chunks))  # 與記憶體中的 Chunk 完全一致
+
+
+def test_search_matches_faiss_ranking(test_db_settings: Settings) -> None:
+    batch, names, hashes, vectors = build_sample()
+    kb_id = save_knowledge_base(test_db_settings, batch, names, hashes, vectors, {})
+    pg = PgVectorStore(test_db_settings, kb_id, FakeEmbeddings())
+    faiss = create_vector_store_from_vectors(batch.chunks, vectors, test_db_settings, FakeEmbeddings())
+    queries = [chunk.page_content for chunk in batch.chunks[:3]] + ["營收", "公式快取", "不存在的內容 XYZ"]
+
+    for query in queries:
+        expected = [d.metadata["chunk_id"] for d in faiss.similarity_search(query, k=20)]
+        actual = [d.metadata["chunk_id"] for d in pg.similarity_search(query, k=20)]
+        assert actual == expected, query
+
+
+def test_search_returns_more_than_hnsw_default_limit(test_db_settings: Settings, tmp_path) -> None:
+    batch, names, hashes, vectors, _ = _many_rows_sample(tmp_path)
+    assert len(batch.chunks) >= 60
+    kb_id = save_knowledge_base(
+        Settings(vector_store_backend="pgvector", database_url=TEST_DATABASE_URL, chunk_size=100, chunk_overlap=10),
+        batch, names, hashes, vectors, {},
+    )
+    store = PgVectorStore(test_db_settings, kb_id, FakeEmbeddings())
+
+    assert len(store.similarity_search("測試資料", k=60)) == 60
+
+
+def test_search_only_reads_requested_knowledge_base(test_db_settings: Settings) -> None:
+    save_knowledge_base(test_db_settings, *build_sample(), {})
+    other = PgVectorStore(test_db_settings, uuid.uuid4(), FakeEmbeddings())
+
+    assert other.similarity_search("營收", k=5) == []

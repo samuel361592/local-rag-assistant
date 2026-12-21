@@ -216,7 +216,7 @@ class RagService:
             emit("retrieval_degraded", warning)
         dense, sparse, errors = [], [], []
         check_cancelled()
-        emit("dense_retrieve", "正在執行 FAISS 語意檢索。")
+        emit("dense_retrieve", "正在執行語意檢索。")
         try:
             dense = similarity_search(self.vector_store, question, self.settings.retrieval_top_k)
             if self.chunk_registry:

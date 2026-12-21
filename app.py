@@ -42,14 +42,10 @@ from src.rag.reranker import (
     RerankerMemoryError,
     RerankerModelNotFoundError,
 )
-from src.rag.vector_store import (
-    create_vector_store,
-    create_vector_store_from_vectors,
-    embed_chunks,
-)
+from src.rag.vector_store import create_vector_store, embed_chunks
 from src.rag.source_location import build_location_label
 from src.rag.knowledge_state import commit_knowledge_base
-from src.rag.pg_store import PgStoreError, save_knowledge_base
+from src.rag.pg_store import PgStoreError, PgVectorStore, save_knowledge_base
 
 
 ACTIVE_JOB_STATUSES = frozenset({"running", "cancelling"})
@@ -713,16 +709,19 @@ def main() -> None:
                     filenames = [file.name for file in uploaded_files]
                     save_to_database = None
                     if settings.vector_store_backend == "pgvector":
-                        # 向量只算一次：同一份向量寫入資料庫，也用來建立本次搜尋用的 FAISS。
+                        # 搜尋直接查資料庫；kb_id 先決定，寫入成功後這個知識庫才會生效。
                         vectors = embed_chunks(batch.chunks, settings)
-                        vector_store = create_vector_store_from_vectors(batch.chunks, vectors, settings)
+                        kb_id = uuid4()
+                        vector_store = PgVectorStore(settings, kb_id)
                         source_hashes = {
                             file.name: hashlib.sha256(file.getvalue()).hexdigest()
                             for file in uploaded_files
                         }
 
                         def save_to_database(stats: dict[str, Any]) -> None:
-                            save_knowledge_base(settings, batch, filenames, source_hashes, vectors, stats)
+                            save_knowledge_base(
+                                settings, batch, filenames, source_hashes, vectors, stats, kb_id=kb_id
+                            )
                     else:
                         vector_store = create_vector_store(batch.chunks, settings)
                 commit_knowledge_base(
