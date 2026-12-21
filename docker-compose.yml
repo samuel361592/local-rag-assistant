@@ -1,0 +1,26 @@
+# 本機 PostgreSQL + pgvector，只供 VECTOR_STORE_BACKEND=pgvector 使用。
+# 啟動：docker compose up -d
+# 停止：docker compose down        （保留資料）
+# 刪除全部資料：docker compose down -v
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: rag_local_only  # 僅限本機；埠號只綁定 127.0.0.1
+      POSTGRES_DB: rag
+    ports:
+      # 本機已有 PostgreSQL 使用 5432，容器改對外開 5433
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # 資料庫第一次建立時，自動依檔名順序執行這個資料夾內的 .sql
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rag -d rag"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:
