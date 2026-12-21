@@ -1,20 +1,34 @@
-"""PostgreSQL + pgvector 知識庫儲存：連線與 schema 檢查。
+"""PostgreSQL + pgvector 知識庫儲存。
 
-對應 docs/pgvector-storage-spec-v0.1.md。目前為第 2 階段：只負責連線與確認
-schema；寫入、搜尋與載入在後續階段加入。
+對應 docs/pgvector-storage-spec-v0.1.md。目前完成：
+- 第 2 階段：連線與 schema 檢查
+- 第 3 階段：建庫寫入（單一交易，失敗完整回滾）
+搜尋與載入在後續階段加入。
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import json
+import uuid
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
 
+import numpy as np
 import psycopg
+import rfc8785
 from pgvector.psycopg import register_vector
 from psycopg.conninfo import conninfo_to_dict
+from psycopg.types.json import Jsonb
 
+from .chunk_identity import digest
 from .config import Settings
+from .document_loader import DocumentBatch
+from .ocr_service import SUPPORTED_IMAGE_SUFFIXES
 
 EXPECTED_SCHEMA_VERSION = 1
 
@@ -111,3 +125,135 @@ def check_schema(conn: psycopg.Connection, settings: Settings) -> SchemaInfo:
             "兩者必須相同。"
         )
     return SchemaInfo(version=version, embedding_dim=embedding_dim)
+
+
+# --- 第 3 階段：建庫寫入 ------------------------------------------------------
+
+FINGERPRINT_FIELDS = (
+    "embedding_model", "chunk_size", "chunk_overlap", "ocr_mode", "ocr_min_text_chars",
+    "vlm_enabled", "vlm_mode", "vlm_model",
+    "excel_max_file_size_mb", "excel_max_sheets", "excel_max_row_index",
+    "excel_max_column_index", "excel_max_cell_chars", "excel_max_row_chars",
+    "excel_max_chunk_chars",
+)
+SOURCE_TEXT_KINDS = {
+    "parsed": "parsed_text_by_source",
+    "ocr": "ocr_text_by_source",
+    "visual": "visual_text_by_source",
+    "vlm_failure": "vlm_failures_by_source",
+}
+# metadata 理論上都是 JSON 型別；遇到例外型別時轉成文字，而不是讓整批建庫失敗。
+_jsonb = partial(Jsonb, dumps=partial(json.dumps, ensure_ascii=False, default=str))
+
+
+def config_fingerprint(settings: Settings) -> str:
+    """影響 Chunk 內容的設定指紋（規格 6.3）。設定相同時永遠得到相同結果。"""
+
+    values = {name: getattr(settings, name) for name in FINGERPRINT_FIELDS}
+    return sha256(rfc8785.dumps(values)).hexdigest()
+
+
+def source_type_for(filename: str) -> str:
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".xlsx":
+        return "excel"
+    if suffix in SUPPORTED_IMAGE_SUFFIXES:
+        return "image"
+    return "pdf"
+
+
+def file_rows(
+    filenames: Sequence[str], source_hashes: Mapping[str, str], batch: DocumentBatch,
+) -> list[tuple[int, str, str, str]]:
+    """組出 kb_files 的資料列，並與 Chunk 上的來源資訊交叉核對。"""
+
+    rows = []
+    for position, filename in enumerate(filenames):
+        content_sha = source_hashes[filename]
+        source_id = digest("source-v1\0" + source_type_for(filename) + "\0" + content_sha)
+        rows.append((position, filename, source_id, content_sha))
+    known = {(name, sid) for _, name, sid, _ in rows}
+    for chunk in batch.chunks:
+        m = chunk.metadata
+        if (m["source_filename"], m["source_id"]) not in known:
+            raise PgStoreError(f"Chunk 的來源「{m['source_filename']}」與上傳檔案清單不一致。")
+    return rows
+
+
+def _reject_nul(text: str, where: str) -> None:
+    # PostgreSQL 的 text／jsonb 不能存 NUL 字元；不默默刪除，以免內容與雜湊不一致。
+    if "\x00" in text:
+        raise PgStoreError(f"{where} 含有 NUL 字元，PostgreSQL 無法儲存；請檢查來源檔案。")
+
+
+def save_knowledge_base(
+    settings: Settings,
+    batch: DocumentBatch,
+    filenames: Sequence[str],
+    source_hashes: Mapping[str, str],
+    vectors: np.ndarray,
+    stats: Mapping[str, Any],
+) -> uuid.UUID:
+    """以單一交易寫入新知識庫並設為 active，刪除舊知識庫（規格 7.1）。
+
+    任一步驟失敗都會 ROLLBACK：資料庫維持舊的 active 知識庫，不留下半成品。
+    """
+
+    chunks = batch.chunks
+    if len(vectors) != len(chunks):
+        raise PgStoreError(f"向量數量 {len(vectors)} 與 Chunk 數量 {len(chunks)} 不符。")
+    files = file_rows(filenames, source_hashes, batch)
+    for chunk in chunks:
+        _reject_nul(chunk.page_content, f"「{chunk.metadata['source_filename']}」的 Chunk")
+    texts = []
+    for kind, attribute in SOURCE_TEXT_KINDS.items():
+        for source_key, content in getattr(batch, attribute).items():
+            _reject_nul(content, f"「{source_key}」的預覽文字")
+            texts.append((kind, source_key, content))
+
+    kb_id = uuid.uuid4()
+    with connect(settings) as conn:
+        check_schema(conn, settings)
+        with conn.transaction():
+            # 先以 retired 寫入，最後才切換為 active，避免違反「只有一個 active」索引。
+            conn.execute(
+                """
+                INSERT INTO knowledge_bases
+                    (id, status, embedding_model, embedding_dim, config_fingerprint, stats)
+                VALUES (%s, 'retired', %s, %s, %s, %s)
+                """,
+                (kb_id, settings.embedding_model, settings.embedding_dimension,
+                 config_fingerprint(settings), _jsonb(dict(stats))),
+            )
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO kb_files (kb_id, position, filename, source_id, source_content_sha256)"
+                    " VALUES (%s, %s, %s, %s, %s)",
+                    [(kb_id, *row) for row in files],
+                )
+                cur.executemany(
+                    """
+                    INSERT INTO chunks (kb_id, chunk_id, position, source_id, source_type,
+                                        content_type, page_content, metadata, embedding)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    [
+                        (kb_id, c.metadata["chunk_id"], position, c.metadata["source_id"],
+                         c.metadata["source_type"], c.metadata["content_type"],
+                         c.page_content, _jsonb(c.metadata), vector)
+                        for position, (c, vector) in enumerate(zip(chunks, vectors, strict=True))
+                    ],
+                )
+                cur.executemany(
+                    "INSERT INTO kb_source_texts (kb_id, kind, source_key, content) VALUES (%s, %s, %s, %s)",
+                    [(kb_id, *text) for text in texts],
+                )
+            stored = conn.execute(
+                "SELECT count(*) FROM chunks WHERE kb_id = %s", (kb_id,)
+            ).fetchone()[0]
+            if stored != len(chunks):
+                raise PgStoreError(f"寫入 Chunk 數 {stored} 與預期 {len(chunks)} 不符。")
+            conn.execute("UPDATE knowledge_bases SET status = 'retired' WHERE status = 'active'")
+            conn.execute("UPDATE knowledge_bases SET status = 'active' WHERE id = %s", (kb_id,))
+            conn.execute("DELETE FROM knowledge_bases WHERE status = 'retired'")
+    return kb_id

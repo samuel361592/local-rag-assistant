@@ -42,9 +42,14 @@ from src.rag.reranker import (
     RerankerMemoryError,
     RerankerModelNotFoundError,
 )
-from src.rag.vector_store import create_vector_store
+from src.rag.vector_store import (
+    create_vector_store,
+    create_vector_store_from_vectors,
+    embed_chunks,
+)
 from src.rag.source_location import build_location_label
 from src.rag.knowledge_state import commit_knowledge_base
+from src.rag.pg_store import PgStoreError, save_knowledge_base
 
 
 ACTIVE_JOB_STATUSES = frozenset({"running", "cancelling"})
@@ -180,6 +185,9 @@ def friendly_error(error: Exception) -> str:
         return "重排模型計算失敗。請檢查模型快取與可用記憶體後再試。"
     if isinstance(error, RetrievalError):
         return error.user_message
+    if isinstance(error, PgStoreError):
+        # 訊息已在 pg_store 中處理過，不含帳號密碼。
+        return f"資料庫儲存失敗：{message}"
     if "paddleocr" in lowered or "paddlepaddle" in lowered:
         return "需要 OCR 時找不到 PaddleOCR 或 PaddlePaddle。請先安裝 OCR 相依套件。"
     if "ocr" in lowered:
@@ -702,12 +710,30 @@ def main() -> None:
                     "正在解析文件、建立文字區塊並建立向量索引……"
                 ):
                     batch = process_uploaded_documents(uploaded_files, settings)
-                    vector_store = create_vector_store(batch.chunks, settings)
+                    filenames = [file.name for file in uploaded_files]
+                    save_to_database = None
+                    if settings.vector_store_backend == "pgvector":
+                        # 向量只算一次：同一份向量寫入資料庫，也用來建立本次搜尋用的 FAISS。
+                        vectors = embed_chunks(batch.chunks, settings)
+                        vector_store = create_vector_store_from_vectors(batch.chunks, vectors, settings)
+                        source_hashes = {
+                            file.name: hashlib.sha256(file.getvalue()).hexdigest()
+                            for file in uploaded_files
+                        }
+
+                        def save_to_database(stats: dict[str, Any]) -> None:
+                            save_knowledge_base(settings, batch, filenames, source_hashes, vectors, stats)
+                    else:
+                        vector_store = create_vector_store(batch.chunks, settings)
                 commit_knowledge_base(
-                    st.session_state, batch, vector_store,
-                    [file.name for file in uploaded_files], settings,
+                    st.session_state, batch, vector_store, filenames, settings,
+                    before_commit=save_to_database,
                 )
-                st.success("知識庫建立完成。")
+                st.success(
+                    "知識庫建立完成，並已儲存到資料庫。"
+                    if settings.vector_store_backend == "pgvector"
+                    else "知識庫建立完成。"
+                )
             except DocumentProcessingError as exc:
                 build_failed = True
                 LOGGER.warning("Knowledge base creation failed: %s", exc)

@@ -1,6 +1,6 @@
 """Commit a fully built knowledge base without retaining stale answer state."""
 
-from typing import MutableMapping, Any, Sequence
+from typing import MutableMapping, Any, Callable, Sequence
 
 from .config import Settings
 from .chunk_identity import build_registry, validate_candidates
@@ -12,7 +12,13 @@ from .release_policy import runtime_verification_status
 def commit_knowledge_base(
     state: MutableMapping[str, Any], batch: DocumentBatch, vector_store: Any,
     filenames: Sequence[str], settings: Settings,
+    before_commit: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
+    """驗證並提交知識庫。
+
+    before_commit 會在全部驗證與 BM25 建立完成後、替換 session state 前呼叫，
+    參數為最終統計數字；例如寫入資料庫。它拋出例外時 session state 完全不變。
+    """
     registry = build_registry(batch.chunks)
     if hasattr(vector_store, "index_to_docstore_id"):
         indexed = [vector_store.docstore.search(key) for key in vector_store.index_to_docstore_id.values()]
@@ -55,6 +61,8 @@ def commit_knowledge_base(
                        bm25_excluded_empty_token_count=bm25.source_document_count-bm25.searchable_document_count,
                        bm25_identifier_overflow_count=bm25.identifier_overflow_count,
                        bm25_status=bm25.status)
+    if before_commit is not None:
+        before_commit(metrics)
     transactional_commit(state, replacement)
 
 
