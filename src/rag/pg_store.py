@@ -4,7 +4,7 @@
 - 第 2 階段：連線與 schema 檢查
 - 第 3 階段：建庫寫入（單一交易，失敗完整回滾）
 - 第 4 階段：PgVectorStore 向量搜尋
-重開後載入在後續階段加入。
+- 第 5 階段：重開後載入生效中的知識庫
 """
 
 from __future__ import annotations
@@ -47,6 +47,10 @@ class PgConnectionError(PgStoreError):
 
 class PgSchemaError(PgStoreError):
     """資料庫 schema 不存在、版本不符或向量維度不符。"""
+
+
+class KnowledgeBaseMismatchError(PgStoreError):
+    """資料庫中的知識庫以不同 Embedding 模型或維度建立，無法與目前設定一起使用。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,3 +319,73 @@ class PgVectorStore:
         except (PgStoreError, psycopg.Error) as exc:
             raise DenseRetrievalError("資料庫語意檢索暫時無法使用。", cause=exc) from exc
         return [Document(page_content=content, metadata=metadata) for content, metadata in rows]
+
+
+# --- 第 5 階段：重開後載入 ----------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedKnowledgeBase:
+    kb_id: uuid.UUID
+    filenames: list[str]
+    chunks: list[Document]
+    stats: dict[str, Any]
+    texts: dict[str, dict[str, str]]  # kind -> {source_key: content}
+    fingerprint_matches: bool
+
+
+def active_knowledge_base_id(settings: Settings) -> uuid.UUID | None:
+    """目前生效中的知識庫 ID；沒有知識庫時回傳 None。"""
+
+    with connect(settings) as conn:
+        row = conn.execute("SELECT id FROM knowledge_bases WHERE status = 'active'").fetchone()
+    return row[0] if row else None
+
+
+def load_active_knowledge_base(settings: Settings) -> LoadedKnowledgeBase | None:
+    """讀回生效中的知識庫（規格 7.2）；沒有知識庫時回傳 None。
+
+    Embedding 模型或維度不同時拋出 KnowledgeBaseMismatchError：舊向量無法與新模型的
+    問題向量比較。切分等設定不同時仍可載入，以 fingerprint_matches=False 表示。
+    """
+
+    with connect(settings) as conn:
+        check_schema(conn, settings)
+        # 結束連線時隱含開始的交易後，才能改變隔離等級。
+        conn.commit()
+        # REPEATABLE READ：整個讀取看到同一個時間點的資料，讀取途中其他分頁重建也不會混到新舊資料。
+        conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        with conn.transaction():
+            kb = conn.execute(
+                """
+                SELECT id, embedding_model, embedding_dim, config_fingerprint, stats
+                FROM knowledge_bases WHERE status = 'active'
+                """
+            ).fetchone()
+            if kb is None:
+                return None
+            kb_id, model, dim, fingerprint, stats = kb
+            if model != settings.embedding_model or dim != settings.embedding_dimension:
+                raise KnowledgeBaseMismatchError(
+                    f"資料庫中的知識庫以 {model}（{dim} 維）建立，目前設定為 "
+                    f"{settings.embedding_model}（{settings.embedding_dimension} 維）；請重新建立知識庫。"
+                )
+            filenames = [row[0] for row in conn.execute(
+                "SELECT filename FROM kb_files WHERE kb_id = %s ORDER BY position", (kb_id,)
+            )]
+            chunks = [
+                Document(page_content=content, metadata=metadata)
+                for content, metadata in conn.execute(
+                    "SELECT page_content, metadata FROM chunks WHERE kb_id = %s ORDER BY position", (kb_id,)
+                )
+            ]
+            texts: dict[str, dict[str, str]] = {kind: {} for kind in SOURCE_TEXT_KINDS}
+            for kind, source_key, content in conn.execute(
+                "SELECT kind, source_key, content FROM kb_source_texts WHERE kb_id = %s ORDER BY kind, source_key",
+                (kb_id,),
+            ):
+                texts[kind][source_key] = content
+    return LoadedKnowledgeBase(
+        kb_id=kb_id, filenames=filenames, chunks=chunks, stats=stats, texts=texts,
+        fingerprint_matches=fingerprint == config_fingerprint(settings),
+    )

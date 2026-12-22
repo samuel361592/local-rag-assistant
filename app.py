@@ -44,8 +44,15 @@ from src.rag.reranker import (
 )
 from src.rag.vector_store import create_vector_store, embed_chunks
 from src.rag.source_location import build_location_label
-from src.rag.knowledge_state import commit_knowledge_base
-from src.rag.pg_store import PgStoreError, PgVectorStore, save_knowledge_base
+from src.rag.knowledge_state import commit_knowledge_base, restore_knowledge_base, transactional_commit
+from src.rag.pg_store import (
+    KnowledgeBaseMismatchError,
+    PgStoreError,
+    PgVectorStore,
+    active_knowledge_base_id,
+    load_active_knowledge_base,
+    save_knowledge_base,
+)
 
 
 ACTIVE_JOB_STATUSES = frozenset({"running", "cancelling"})
@@ -615,6 +622,8 @@ def render_question_interface(settings: Settings) -> None:
                 st.warning(
                     "尚未建立知識庫，請先上傳 PDF 或圖片文件並按下「建立知識庫」。"
                 )
+            elif not knowledge_base_is_current(settings):
+                pass  # 已顯示原因；知識庫重新載入後請使用者重新送出
             else:
                 st.session_state["rag_job"] = start_rag_job(
                     question,
@@ -668,12 +677,87 @@ def render_question_interface(settings: Settings) -> None:
                 render_progress_events(job.progress_events)
 
 
+def load_knowledge_base_from_database(settings: Settings) -> str | None:
+    """把資料庫中生效的知識庫載入 session；回傳要顯示的提示文字。
+
+    資料庫沒有知識庫時清空 session 中的知識庫。失敗時拋出 PgStoreError，session 不變。
+    """
+
+    loaded = load_active_knowledge_base(settings)
+    if loaded is None:
+        transactional_commit(st.session_state, {})
+        return None
+    warning = None
+    if not loaded.fingerprint_matches:
+        warning = (
+            "目前的切分、OCR、VLM 或 Excel 設定與建立這個知識庫時不同；"
+            "可以繼續使用，但建議重新建立知識庫，讓結果與目前設定一致。"
+        )
+    restore_knowledge_base(
+        st.session_state,
+        vector_store=PgVectorStore(settings, loaded.kb_id),
+        chunks=loaded.chunks, filenames=loaded.filenames, stats=loaded.stats, settings=settings,
+        parsed=loaded.texts["parsed"], ocr=loaded.texts["ocr"], visual=loaded.texts["visual"],
+        vlm_failures=loaded.texts["vlm_failure"],
+        extra={"knowledge_base_id": loaded.kb_id, "knowledge_base_warning": warning},
+    )
+    return f"已從資料庫載入知識庫：{len(loaded.filenames)} 份檔案、{len(loaded.chunks)} 個 Chunk。"
+
+
+def restore_on_startup(settings: Settings) -> None:
+    """pgvector 模式下，工作階段第一次執行時自動載入資料庫中的知識庫。"""
+
+    if settings.vector_store_backend != "pgvector" or st.session_state.get("pg_load_attempted"):
+        return
+    st.session_state["pg_load_attempted"] = True
+    if "vector_store" in st.session_state:
+        return
+    try:
+        notice = load_knowledge_base_from_database(settings)
+    except KnowledgeBaseMismatchError as exc:
+        st.error(str(exc))
+        return
+    except PgStoreError as exc:
+        st.warning(f"無法從資料庫載入知識庫：{exc}")
+        return
+    except Exception:
+        LOGGER.exception("Knowledge base restore failed unexpectedly.")
+        st.error("從資料庫載入知識庫時發生未預期錯誤；可重新建立知識庫。")
+        return
+    if notice:
+        st.session_state["knowledge_base_notice"] = notice
+
+
+def knowledge_base_is_current(settings: Settings) -> bool:
+    """提問前確認本分頁的知識庫仍是資料庫中生效的那一個；不是則載入最新版本。"""
+
+    if settings.vector_store_backend != "pgvector" or "knowledge_base_id" not in st.session_state:
+        return True
+    try:
+        active = active_knowledge_base_id(settings)
+    except PgStoreError:
+        return True  # 交給檢索流程顯示資料庫錯誤
+    if active == st.session_state["knowledge_base_id"]:
+        return True
+    try:
+        load_knowledge_base_from_database(settings)
+    except PgStoreError as exc:
+        st.warning(f"知識庫已在其他分頁變更，但無法載入最新版本：{exc}")
+        return False
+    st.session_state["knowledge_base_notice"] = (
+        "知識庫已在其他分頁更新，已載入最新版本，請重新送出問題。"
+        if active is not None else "知識庫已在其他分頁清空，請重新建立知識庫。"
+    )
+    st.rerun()
+    return False
+
+
 def main() -> None:
     st.set_page_config(page_title="本機 RAG 問答助手", page_icon="📚", layout="wide")
     st.title("本機 RAG 問答助手")
     st.write(
-        "上傳公開的 PDF、圖片或 Excel 文件，建立暫存於本次工作階段的知識庫，"
-        "並依文件內容進行問答。"
+        "上傳公開的 PDF、圖片或 Excel 文件，建立知識庫並依文件內容進行問答。"
+        "預設知識庫暫存於本次工作階段；設定 VECTOR_STORE_BACKEND=pgvector 時會保存到資料庫。"
     )
     st.caption("本工具僅供資訊整理與學習，不構成法律或合規建議。")
 
@@ -684,6 +768,10 @@ def main() -> None:
         st.stop()
     settings = render_ocr_controls(settings)
     settings = render_vlm_controls(settings)
+    restore_on_startup(settings)
+    notice = st.session_state.pop("knowledge_base_notice", None)
+    if notice:
+        st.info(notice)
 
     uploaded_files = st.file_uploader(
         "上傳一份或多份 PDF、圖片或 Excel 文件（PNG / JPG / XLSX）",
@@ -727,6 +815,10 @@ def main() -> None:
                 commit_knowledge_base(
                     st.session_state, batch, vector_store, filenames, settings,
                     before_commit=save_to_database,
+                    extra=(
+                        {"knowledge_base_id": kb_id, "knowledge_base_warning": None}
+                        if settings.vector_store_backend == "pgvector" else None
+                    ),
                 )
                 st.success(
                     "知識庫建立完成，並已儲存到資料庫。"
@@ -746,6 +838,8 @@ def main() -> None:
 
     if st.session_state.get("active_knowledge_files"):
         st.caption("目前生效檔案：" + "、".join(st.session_state["active_knowledge_files"]))
+    if st.session_state.get("knowledge_base_warning"):
+        st.warning(st.session_state["knowledge_base_warning"])
     stats = st.session_state.get("knowledge_stats")
     if stats and stats.get("bm25_status") == "empty_no_tokens":
         st.warning("BM25 沒有可搜尋詞彙，本知識庫將以 Dense Retrieval 為主。")

@@ -1,4 +1,4 @@
-"""pgvector 儲存測試：設定驗證、連線、schema 檢查（第 2 階段）、建庫寫入（第 3 階段）與向量搜尋（第 4 階段）。
+"""pgvector 儲存測試：設定驗證、連線、schema 檢查（第 2 階段）、建庫寫入（第 3 階段）、向量搜尋（第 4 階段）與重開後載入（第 5 階段）。
 
 整合測試需要資料庫：設定環境變數 TEST_DATABASE_URL 才會執行，否則 skip。
 寫入類測試會清空資料表，所以只允許名稱以 _test 結尾的資料庫。例如（PowerShell）：
@@ -17,8 +17,10 @@ from pathlib import Path
 import numpy as np
 import psycopg
 import pytest
+import streamlit as st
 from langchain_core.embeddings import Embeddings
 from openpyxl import Workbook
+from streamlit.testing.v1 import AppTest
 
 from src.rag.chunk_identity import build_registry, validate_candidates
 from src.rag.config import Settings, load_settings
@@ -26,15 +28,18 @@ from src.rag.document_loader import process_uploaded_documents
 from src.rag.knowledge_state import commit_knowledge_base
 from src.rag.pg_store import (
     EXPECTED_SCHEMA_VERSION,
+    KnowledgeBaseMismatchError,
     PgConnectionError,
     PgSchemaError,
     PgStoreError,
     PgVectorStore,
+    active_knowledge_base_id,
     check_schema,
     config_fingerprint,
     connect,
     describe_database,
     file_rows,
+    load_active_knowledge_base,
     save_knowledge_base,
     source_type_for,
 )
@@ -472,3 +477,143 @@ def test_search_only_reads_requested_knowledge_base(test_db_settings: Settings) 
     other = PgVectorStore(test_db_settings, uuid.uuid4(), FakeEmbeddings())
 
     assert other.similarity_search("營收", k=5) == []
+
+
+# --- 第 5 階段：重開後載入 ----------------------------------------------------
+
+APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
+
+
+def test_load_returns_none_without_knowledge_base(test_db_settings: Settings) -> None:
+    assert load_active_knowledge_base(test_db_settings) is None
+    assert active_knowledge_base_id(test_db_settings) is None
+
+
+def test_round_trip_restores_identical_knowledge_base(test_db_settings: Settings) -> None:
+    batch, names, hashes, vectors = build_sample()
+    stats = {"documents": 2, "chunks": len(batch.chunks), "average_ocr_confidence": None}
+    kb_id = save_knowledge_base(test_db_settings, batch, names, hashes, vectors, stats)
+
+    loaded = load_active_knowledge_base(test_db_settings)
+
+    assert loaded.kb_id == kb_id == active_knowledge_base_id(test_db_settings)
+    assert loaded.filenames == names
+    assert loaded.stats == stats
+    assert loaded.fingerprint_matches is True
+    assert loaded.texts["parsed"] == batch.parsed_text_by_source
+    assert [c.page_content for c in loaded.chunks] == [c.page_content for c in batch.chunks]
+    assert [c.metadata for c in loaded.chunks] == [c.metadata for c in batch.chunks]
+    build_registry(loaded.chunks)  # 每個 Chunk 通過 chunk_identity 驗證
+
+
+def test_load_flags_changed_chunk_settings(test_db_settings: Settings) -> None:
+    save_knowledge_base(test_db_settings, *build_sample(), {})
+    changed = Settings(vector_store_backend="pgvector", database_url=TEST_DATABASE_URL, chunk_size=400)
+
+    assert load_active_knowledge_base(changed).fingerprint_matches is False
+
+
+def test_load_rejects_different_embedding_model(test_db_settings: Settings) -> None:
+    save_knowledge_base(test_db_settings, *build_sample(), {})
+    other_model = Settings(vector_store_backend="pgvector", database_url=TEST_DATABASE_URL, embedding_model="other-embed")
+
+    with pytest.raises(KnowledgeBaseMismatchError, match="bge-m3"):
+        load_active_knowledge_base(other_model)
+
+
+def _app(monkeypatch, settings: Settings, files: list) -> AppTest:
+    """以假 Embedding 啟動 app；每次呼叫代表一個新的瀏覽器工作階段（等同重開 app）。"""
+
+    from src.rag import config as config_module
+    from src.rag import vector_store as vector_store_module
+
+    monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: files)
+    monkeypatch.setattr(config_module, "load_settings", lambda: settings)
+    monkeypatch.setattr(
+        vector_store_module, "embed_chunks",
+        lambda chunks, s, embeddings=None: embed_chunks(chunks, s, FakeEmbeddings()),
+    )
+    app = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    assert not app.exception
+    return app
+
+
+def _app_settings(**overrides) -> Settings:
+    return Settings(
+        vector_store_backend="pgvector", database_url=TEST_DATABASE_URL,
+        vlm_enabled=False, reranker_enabled=False, **overrides,
+    )
+
+
+def _build(app: AppTest) -> None:
+    next(b for b in app.button if b.label == "建立知識庫").click().run()
+    assert not app.exception
+
+
+def test_app_restores_knowledge_base_after_restart(test_db_settings, monkeypatch) -> None:
+    files = [_upload(EXCEL_FIXTURES / "excel_success_cases.xlsx")]
+    first = _app(monkeypatch, _app_settings(), files)
+    assert "vector_store" not in first.session_state  # 資料庫還是空的
+    _build(first)
+    built_chunks = first.session_state["knowledge_chunks"]
+    built_stats = first.session_state["knowledge_stats"]
+
+    restarted = _app(monkeypatch, _app_settings(), [])
+
+    state = restarted.session_state
+    assert any("已從資料庫載入知識庫" in info.value for info in restarted.info)
+    assert state["knowledge_base_id"] == first.session_state["knowledge_base_id"]
+    assert state["active_knowledge_files"] == ["excel_success_cases.xlsx"]
+    assert [c.metadata for c in state["knowledge_chunks"]] == [c.metadata for c in built_chunks]
+    assert state["knowledge_stats"] == built_stats
+    assert isinstance(state["vector_store"], PgVectorStore)
+    assert not state["knowledge_base_warning"]
+
+
+def test_app_warns_when_chunk_settings_changed(test_db_settings, monkeypatch) -> None:
+    _build(_app(monkeypatch, _app_settings(), [_upload(EXCEL_FIXTURES / "excel_success_cases.xlsx")]))
+
+    restarted = _app(monkeypatch, _app_settings(chunk_size=400), [])
+
+    assert any("建議重新建立知識庫" in w.value for w in restarted.warning)
+    assert "vector_store" in restarted.session_state
+
+
+def test_app_refuses_knowledge_base_from_other_model(test_db_settings, monkeypatch) -> None:
+    _build(_app(monkeypatch, _app_settings(), [_upload(EXCEL_FIXTURES / "excel_success_cases.xlsx")]))
+
+    restarted = _app(monkeypatch, _app_settings(embedding_model="other-embed"), [])
+
+    assert any("請重新建立知識庫" in e.value for e in restarted.error)
+    assert "vector_store" not in restarted.session_state
+
+
+def test_app_starts_when_database_unreachable(monkeypatch) -> None:
+    settings = Settings(
+        vector_store_backend="pgvector", database_url="postgresql://rag:top-secret@127.0.0.1:1/rag_test",
+        database_connect_timeout_seconds=1, vlm_enabled=False, reranker_enabled=False,
+    )
+
+    app = _app(monkeypatch, settings, [])
+
+    assert any("無法從資料庫載入知識庫" in w.value for w in app.warning)
+    assert all("top-secret" not in w.value for w in app.warning)
+    assert "vector_store" not in app.session_state
+
+
+def test_app_reloads_when_other_tab_rebuilt(test_db_settings, monkeypatch) -> None:
+    tab_b_files: list = []
+    _build(_app(monkeypatch, _app_settings(), [_upload(EXCEL_FIXTURES / "excel_success_cases.xlsx")]))
+    tab_b = _app(monkeypatch, _app_settings(), tab_b_files)
+    old_id = tab_b.session_state["knowledge_base_id"]
+    # 分頁 A 以另一份檔案重建，舊知識庫從資料庫刪除
+    _build(_app(monkeypatch, _app_settings(), [_upload(EXCEL_FIXTURES / "formula_cached_synthetic.xlsx")]))
+
+    tab_b.text_area(key="rag_question_input").input("營收是多少？")
+    next(b for b in tab_b.button if b.label == "送出問題").click().run()
+
+    assert not tab_b.exception
+    assert tab_b.session_state["knowledge_base_id"] != old_id
+    assert tab_b.session_state["active_knowledge_files"] == ["formula_cached_synthetic.xlsx"]
+    assert any("已在其他分頁更新" in info.value for info in tab_b.info)
+    assert "rag_job" not in tab_b.session_state  # 沒有用舊知識庫送出問題
