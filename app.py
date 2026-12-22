@@ -50,6 +50,8 @@ from src.rag.pg_store import (
     PgStoreError,
     PgVectorStore,
     active_knowledge_base_id,
+    clear_knowledge_base,
+    describe_database,
     load_active_knowledge_base,
     save_knowledge_base,
 )
@@ -752,6 +754,36 @@ def knowledge_base_is_current(settings: Settings) -> bool:
     return False
 
 
+def render_database_controls(settings: Settings) -> None:
+    """pgvector 模式下顯示資料庫位置與「清空知識庫」（需二次確認）。"""
+
+    if settings.vector_store_backend != "pgvector":
+        return
+    st.subheader("資料庫知識庫")
+    st.caption(f"知識庫保存於 PostgreSQL（{describe_database(settings.database_url)}），重開 app 後會自動載入。")
+    job_active = is_job_active(st.session_state.get("rag_job"))
+    if not st.session_state.get("confirm_clear_knowledge_base"):
+        if st.button("清空知識庫", disabled=job_active):
+            st.session_state["confirm_clear_knowledge_base"] = True
+            st.rerun()
+        return
+    st.warning("確定要清空知識庫嗎？資料庫中的檔案、Chunk 與向量都會刪除，無法復原。")
+    confirm_column, cancel_column = st.columns(2)
+    if confirm_column.button("確認清空", type="primary", disabled=job_active):
+        st.session_state.pop("confirm_clear_knowledge_base", None)
+        try:
+            clear_knowledge_base(settings)
+        except PgStoreError as exc:
+            st.error(friendly_error(exc))
+            return
+        transactional_commit(st.session_state, {})
+        st.session_state["knowledge_base_notice"] = "知識庫已清空。"
+        st.rerun()
+    if cancel_column.button("取消"):
+        st.session_state.pop("confirm_clear_knowledge_base", None)
+        st.rerun()
+
+
 def main() -> None:
     st.set_page_config(page_title="本機 RAG 問答助手", page_icon="📚", layout="wide")
     st.title("本機 RAG 問答助手")
@@ -869,6 +901,7 @@ def main() -> None:
                 columns[index % 3].metric(label, stats[key])
         if stats.get("average_ocr_confidence") is not None:
             st.caption(f"OCR 平均信心分數：{stats['average_ocr_confidence']:.2%}")
+    render_database_controls(settings)
 
     st.divider()
     question_tab, chunks_tab, ocr_tab, vlm_tab = st.tabs(

@@ -61,7 +61,7 @@ qwen3:4b 根據 Context 產生回答
 
 Embedding 與 Reranker 的用途不同：Embedding 將問題與 Chunk 轉成向量，讓 FAISS 快速找出候選集合；Reranker 直接比較問題與候選文字，進行較精細但較耗時的第二階段排序。Reranker 由 Python 的 FlagEmbedding 載入 Hugging Face 模型，不透過 Ollama。
 
-索引只存在目前的 Streamlit 工作階段，重新啟動應用程式後需重新上傳並建立知識庫。本版不會載入或寫出 FAISS pickle 檔案。
+預設（`VECTOR_STORE_BACKEND=faiss`）索引只存在目前的 Streamlit 工作階段，重新啟動應用程式後需重新上傳並建立知識庫。本版不會載入或寫出 FAISS pickle 檔案。若要重開後保留知識庫，請改用 [PostgreSQL + pgvector](#postgresql--pgvector-知識庫儲存選用)。
 
 ## Excel XLSX 支援（v2.3）
 
@@ -125,11 +125,83 @@ Chunk 預覽支援檔案、來源類型、位置、工作表與關鍵字篩選�
 目前缺少由 Excel／LibreOffice 儲存的 `formula_cached.xlsx`，該項測試會明確 skip；
 合成快取測試不替代真實應用程式快取驗收。實際模型問答仍須以本機 Ollama 完成人工驗證。
 
+## PostgreSQL + pgvector 知識庫儲存（選用）
+
+設定 `VECTOR_STORE_BACKEND=pgvector` 後，知識庫保存在本機 Docker 中的 PostgreSQL：
+建庫時寫入資料庫，問答直接以 pgvector 搜尋，重開 app 後自動載入，不需重新上傳。
+預設仍為 `faiss`，未設定時行為與原本相同。
+
+### 啟動資料庫
+
+需先安裝並啟動 Docker Desktop。在專案資料夾執行：
+
+```powershell
+docker compose up -d
+```
+
+第一次啟動會下載 `pgvector/pgvector:pg17`，並自動建立資料表（`db/init/001_schema.sql`）
+與整合測試用的 `rag_test` 資料庫。埠號只綁定 `127.0.0.1:5433`，區網無法連線。
+
+### 設定
+
+在 `.env` 加入：
+
+```dotenv
+VECTOR_STORE_BACKEND=pgvector
+DATABASE_URL=postgresql://rag:rag_local_only@127.0.0.1:5433/rag
+DATABASE_CONNECT_TIMEOUT_SECONDS=5
+EMBEDDING_DIMENSION=1024
+```
+
+密碼 `rag_local_only` 只供本機使用，若修改請同時修改 `docker-compose.yml`。
+
+### 行為
+
+- 建庫：全部檔案、Chunk、向量、統計與預覽文字在同一個資料庫交易中寫入；任何步驟失敗都會完整回滾，保留舊知識庫。
+- 問答：以 cosine 距離搜尋；bge-m3 向量已正規化，前 20 筆排序與 FAISS 相同。
+- 重開：每個工作階段第一次開啟時自動載入生效中的知識庫。
+  - Embedding 模型或維度與建庫時不同：拒絕載入，需重新建立。
+  - 切分、OCR、VLM 或 Excel 設定不同：可使用，但顯示建議重建的警告。
+  - 資料庫無法連線：app 照常開啟並顯示提示。
+- 全 app 共用一份知識庫：在一個分頁重建或清空後，其他分頁送出問題時會先自動載入最新狀態，並請使用者重新送出。
+- 「清空知識庫」按鈕（需二次確認）刪除資料庫中的全部知識庫。
+- 每次建庫仍以整批檔案取代，不支援新增或刪除單一檔案。
+- Retrieval Evaluation 與 Hybrid 驗收維持使用 FAISS，不受此設定影響。
+
+### 常用指令
+
+| 指令 | 作用 |
+| --- | --- |
+| `docker compose up -d` | 啟動資料庫 |
+| `docker compose down` | 停止資料庫，保留資料 |
+| `docker compose down -v` | 停止並刪除全部資料（含上傳文件內容） |
+| `docker compose exec db psql -U rag -d rag` | 進入資料庫，`\dt` 列出資料表，`\q` 離開 |
+
+若資料庫是在加入 `rag_test` 之前建立，執行一次：
+
+```powershell
+docker compose exec db psql -U rag -d rag -f /docker-entrypoint-initdb.d/002_create_test_database.sql
+```
+
+### 資料庫整合測試
+
+未設定 `TEST_DATABASE_URL` 時整合測試自動略過。寫入類測試會清空資料表，
+因此只接受名稱以 `_test` 結尾的資料庫：
+
+```powershell
+$env:TEST_DATABASE_URL = "postgresql://rag:rag_local_only@127.0.0.1:5433/rag_test"
+.venv\Scripts\python.exe -m pytest tests/test_pg_store.py
+```
+
 ## 專案結構
 
 ```text
 local-rag-assistant/
 ├── app.py
+├── docker-compose.yml
+├── db/init/
+│   ├── 001_schema.sql
+│   └── 002_create_test_database.sql
 ├── scripts/
 │   ├── download_evaluation_pdfs.ps1
 │   └── evaluate_retrieval.py
@@ -145,6 +217,7 @@ local-rag-assistant/
 │   ├── evaluation_cache.py
 │   ├── reranker.py
 │   ├── vector_store.py
+│   ├── pg_store.py
 │   ├── prompt.py
 │   └── rag_service.py
 ├── tests/
@@ -169,6 +242,8 @@ local-rag-assistant/
 - `src/rag/vlm_service.py`：呼叫 Ollama VLM、驗證結構化輸出並格式化視覺描述。
 - `src/rag/evaluation.py`：驗證 Golden Dataset、判定 Retrieval Hit，並計算 Hit Rate@1、@3、@5、@8 與 MRR。
 - `src/rag/vector_store.py`：建立 Ollama Embedding client，將 Chunks 寫入 FAISS，並提供相似度搜尋。
+- `src/rag/pg_store.py`：PostgreSQL + pgvector 連線、schema 檢查、知識庫交易寫入、向量搜尋、重開載入與清空。
+- `docker-compose.yml`、`db/init/`：本機 PostgreSQL + pgvector 容器與資料表定義。
 - `src/rag/reranker.py`：延遲載入並快取 FlagEmbedding Reranker，負責第二階段評分與穩定排序。
 - `src/rag/prompt.py`：集中管理系統提示詞與使用者提示詞格式，限制模型只能根據文件內容回答。
 - `src/rag/rag_service.py`：協調檢索、Context 格式化、呼叫聊天模型與回傳回答來源。
@@ -362,6 +437,8 @@ Reranker 設定不會加入 FAISS cache key，因為它不改變 PDF、Chunk、E
 - 無法載入 Reranker：確認已安裝 `FlagEmbedding`、網路可連線至 Hugging Face，並確認 `RERANKER_MODEL` 名稱正確。若本機記憶體有限，可在 `.env` 設定 `RERANKER_ENABLED=false` 暫時停用。
 - PDF 沒有文字：確認 `OCR_MODE` 不是 `disabled`，且已安裝 PaddleOCR 與 PaddlePaddle。
 - PDF 解壓縮錯誤：若看到 `Error -3 while decompressing data: invalid code lengths set`，通常代表 PDF 內部壓縮資料不標準或部分損毀。可先確認是否仍能建立知識庫；若無法解析，請用瀏覽器或 PDF 閱讀器開啟後「列印成 PDF」重新輸出一份再上傳。
+- 無法從資料庫載入知識庫：確認 Docker Desktop 已啟動，並在專案資料夾執行 `docker compose up -d`。
+- `docker compose up -d` 出現 `ports are not available`：本機 5433 已被占用，請修改 `docker-compose.yml` 的對外埠號與 `DATABASE_URL`。
 - 回答不正確：展開「實際檢索到的原始文字區塊」，先確認檢索結果是否包含答案，再調整 Chunk 或問題用詞。
 # Hybrid Retrieval（v1.6.2）
 

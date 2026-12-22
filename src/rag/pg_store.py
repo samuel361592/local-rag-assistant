@@ -5,6 +5,7 @@
 - 第 3 階段：建庫寫入（單一交易，失敗完整回滾）
 - 第 4 階段：PgVectorStore 向量搜尋
 - 第 5 階段：重開後載入生效中的知識庫
+- 第 6 階段：清空知識庫
 """
 
 from __future__ import annotations
@@ -389,3 +390,17 @@ def load_active_knowledge_base(settings: Settings) -> LoadedKnowledgeBase | None
         kb_id=kb_id, filenames=filenames, chunks=chunks, stats=stats, texts=texts,
         fingerprint_matches=fingerprint == config_fingerprint(settings),
     )
+
+
+# --- 第 6 階段：清空知識庫 ----------------------------------------------------
+
+
+def clear_knowledge_base(settings: Settings) -> int:
+    """刪除資料庫中全部知識庫（規格 7.4）；回傳刪除的知識庫數量。
+
+    ON DELETE CASCADE 會一併刪除檔案、Chunk 與預覽文字。
+    """
+
+    with connect(settings) as conn:
+        check_schema(conn, settings)
+        return conn.execute("DELETE FROM knowledge_bases").rowcount

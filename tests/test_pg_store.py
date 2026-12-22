@@ -1,4 +1,4 @@
-"""pgvector 儲存測試：設定驗證、連線、schema 檢查（第 2 階段）、建庫寫入（第 3 階段）、向量搜尋（第 4 階段）與重開後載入（第 5 階段）。
+"""pgvector 儲存測試：設定驗證、連線、schema 檢查（第 2 階段）、建庫寫入（第 3 階段）、向量搜尋（第 4 階段）、重開後載入（第 5 階段）與清空知識庫（第 6 階段）。
 
 整合測試需要資料庫：設定環境變數 TEST_DATABASE_URL 才會執行，否則 skip。
 寫入類測試會清空資料表，所以只允許名稱以 _test 結尾的資料庫。例如（PowerShell）：
@@ -35,6 +35,7 @@ from src.rag.pg_store import (
     PgVectorStore,
     active_knowledge_base_id,
     check_schema,
+    clear_knowledge_base,
     config_fingerprint,
     connect,
     describe_database,
@@ -617,3 +618,70 @@ def test_app_reloads_when_other_tab_rebuilt(test_db_settings, monkeypatch) -> No
     assert tab_b.session_state["active_knowledge_files"] == ["formula_cached_synthetic.xlsx"]
     assert any("已在其他分頁更新" in info.value for info in tab_b.info)
     assert "rag_job" not in tab_b.session_state  # 沒有用舊知識庫送出問題
+
+
+# --- 第 6 階段：清空知識庫 ----------------------------------------------------
+
+
+def _click(app: AppTest, label: str) -> None:
+    next(b for b in app.button if b.label == label).click().run()
+    assert not app.exception
+
+
+def test_clear_removes_every_knowledge_base_row(test_db_settings: Settings) -> None:
+    save_knowledge_base(test_db_settings, *build_sample(), {})
+
+    assert clear_knowledge_base(test_db_settings) == 1
+
+    assert load_active_knowledge_base(test_db_settings) is None
+    assert _db_counts(test_db_settings) == {"kbs": [], "files": 0, "chunks": 0, "texts": 0}
+
+
+def test_app_clear_requires_confirmation_and_survives_restart(test_db_settings, monkeypatch) -> None:
+    app = _app(monkeypatch, _app_settings(), [_upload(EXCEL_FIXTURES / "excel_success_cases.xlsx")])
+    _build(app)
+
+    _click(app, "清空知識庫")
+    assert any("無法復原" in w.value for w in app.warning)
+    assert load_active_knowledge_base(test_db_settings) is not None  # 尚未確認，不刪除
+
+    _click(app, "確認清空")
+    assert any("知識庫已清空" in info.value for info in app.info)
+    assert "vector_store" not in app.session_state
+    assert "knowledge_base_id" not in app.session_state
+    assert _db_counts(test_db_settings)["kbs"] == []
+
+    restarted = _app(monkeypatch, _app_settings(), [])
+    assert "vector_store" not in restarted.session_state
+    assert not any("已從資料庫載入" in info.value for info in restarted.info)
+
+
+def test_app_clear_can_be_cancelled(test_db_settings, monkeypatch) -> None:
+    app = _app(monkeypatch, _app_settings(), [_upload(EXCEL_FIXTURES / "excel_success_cases.xlsx")])
+    _build(app)
+    kb_id = app.session_state["knowledge_base_id"]
+
+    _click(app, "清空知識庫")
+    _click(app, "取消")
+
+    assert app.session_state["knowledge_base_id"] == kb_id
+    assert active_knowledge_base_id(test_db_settings) == kb_id
+    assert any(b.label == "清空知識庫" for b in app.button)
+
+
+def test_app_hides_database_controls_in_faiss_mode(monkeypatch) -> None:
+    app = _app(monkeypatch, Settings(vlm_enabled=False, reranker_enabled=False), [])
+
+    assert not any(b.label == "清空知識庫" for b in app.button)
+    assert not any(h.value == "資料庫知識庫" for h in app.subheader)
+
+
+def test_app_rebuilds_bm25_after_restart_when_hybrid_enabled(test_db_settings, monkeypatch) -> None:
+    hybrid = _app_settings(hybrid_search_enabled=True)
+    _build(_app(monkeypatch, hybrid, [_upload(EXCEL_FIXTURES / "excel_success_cases.xlsx")]))
+
+    restarted = _app(monkeypatch, hybrid, [])
+
+    state = restarted.session_state
+    assert state["bm25_store"].source_document_count == len(state["knowledge_chunks"])
+    assert state["knowledge_stats"]["bm25_status"] != "disabled"
