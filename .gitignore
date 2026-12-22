@@ -11,6 +11,8 @@ __pycache__/
 documents/*
 !documents/.gitkeep
 *.pdf
+# Synthetic sample documents for testing (tracked)
+!samples/*.pdf
 
 # FAISS/local storage (keep the directory placeholder)
 storage/*
